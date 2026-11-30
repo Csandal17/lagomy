@@ -109,13 +109,13 @@ def test_google_download_names_are_found(tmp_path):
 def test_cli_exit_codes(tmp_path, capsys):
     write_sheet(tmp_path, clean_sheet())
     assert check_data.main([str(tmp_path)]) == 0
-    assert "0 errors, 0 checks" in capsys.readouterr().out
+    assert "0 errors, 0 warnings, 0 info" in capsys.readouterr().out
 
     sheet = clean_sheet()
     sheet["Product_Ingredients"][0][1] = "cholecalciferol"
     write_sheet(tmp_path, sheet)
     assert check_data.main([str(tmp_path)]) == 1
-    assert "1 error, 0 checks" in capsys.readouterr().out
+    assert "1 error, 0 warnings, 0 info" in capsys.readouterr().out
 
 
 def test_missing_required_tab(tmp_path, capsys):
@@ -247,7 +247,7 @@ def test_per_serving_needs_the_serving_on_the_product(tmp_path):
     for row in sheet["Product_Ingredients"][1:]:
         row[4] = "per serving"
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check"
+    assert finding.level == "warning"
     assert "doesn't say what a serving is" in finding.message
 
     sheet["Products"][1][10] = "serving = 2 tablets daily"
@@ -267,7 +267,7 @@ def test_pct_nrv_that_doesnt_match_the_amount(tmp_path):
     sheet = clean_sheet()
     sheet["Product_Ingredients"][2][5] = "200%"  # 14 mg iron is 100% of 14 mg
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check"
+    assert finding.level == "warning"
     assert "doesn't match 14 mg against the iron NRV of 14 mg (100%)" in finding.message
 
 
@@ -288,7 +288,7 @@ def test_pct_nrv_format(tmp_path):
     sheet = clean_sheet()
     sheet["Product_Ingredients"][1][5] = "100"
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check" and "usual 100% form" in finding.message
+    assert finding.level == "warning" and "usual 100% form" in finding.message
 
 
 def test_duplicate_row(tmp_path):
@@ -340,7 +340,7 @@ def test_barcode_used_twice(tmp_path):
     sheet = clean_sheet()
     sheet["Products"][1][3] = sheet["Products"][0][3]
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check" and "is also on row 2" in finding.message
+    assert finding.level == "warning" and "is also on row 2" in finding.message
 
 
 def test_tbc_barcode_is_fine(tmp_path):
@@ -403,7 +403,7 @@ def test_unii_format_and_duplicates(tmp_path):
     sheet = clean_sheet()
     sheet["Ingredients"][1][6] = "1C6V77QF41"
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check" and "also on I001" in finding.message
+    assert finding.level == "warning" and "also on I001" in finding.message
 
 
 def test_null_ids_need_a_reason(tmp_path):
@@ -435,12 +435,12 @@ def test_warning_type_and_statutory_line(tmp_path):
     )
     report = run(tmp_path, sheet)[0]
     assert any("warning_type 'general'" in m for m in messages(report, "error"))
-    assert any("statutory" in m for m in messages(report, "check"))
+    assert any("statutory" in m for m in messages(report, "warning"))
 
 
 def test_claim_for_an_ingredient_the_product_doesnt_have(tmp_path):
     sheet = clean_sheet()
     sheet["Product_Claims"][0][2] = "vitamin D3"
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "check"
+    assert finding.level == "warning"
     assert "P002 has no Product_Ingredients row for 'vitamin D3'" in finding.message

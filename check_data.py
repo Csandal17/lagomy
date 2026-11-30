@@ -121,28 +121,42 @@ NULL_WORDS = {"", "NULL", "TBC"}
 class Finding:
     tab: str
     row: int | None  # the sheet's row number; None for whole-tab findings
-    level: str  # "error" or "check"
+    level: str  # "error", "warning" or "info"
     message: str
 
 
+LEVELS = ["error", "warning", "info"]
+
+
 class Report:
+    """Findings at three levels. Only errors change the exit status."""
+
     def __init__(self):
         self.findings: list[Finding] = []
-        self.notes: list[str] = []
 
     def error(self, tab, row, message):
         self.findings.append(Finding(tab, row, "error", message))
 
-    def check(self, tab, row, message):
-        self.findings.append(Finding(tab, row, "check", message))
+    def warning(self, tab, row, message):
+        self.findings.append(Finding(tab, row, "warning", message))
+
+    def info(self, tab, row, message):
+        self.findings.append(Finding(tab, row, "info", message))
+
+    def at(self, level):
+        return [f for f in self.findings if f.level == level]
 
     @property
     def errors(self):
-        return [f for f in self.findings if f.level == "error"]
+        return self.at("error")
 
     @property
-    def checks(self):
-        return [f for f in self.findings if f.level == "check"]
+    def warnings(self):
+        return self.at("warning")
+
+    @property
+    def infos(self):
+        return self.at("info")
 
 
 # Reading the files ----------------------------------------------------------
@@ -283,11 +297,11 @@ def check_ingredients(report, rows):
         if kind and kind not in INGREDIENT_TYPES:
             report.error(tab, number, f"type {kind!r} isn't one of the dropdown values.")
         elif not kind:
-            report.check(tab, number, "type is blank.")
+            report.warning(tab, number, "type is blank.")
 
         synonyms = value(row, "synonyms")
         if ", " in synonyms:
-            report.check(tab, number, "synonyms contain a comma: separate synonyms with ; (semicolons).")
+            report.warning(tab, number, "synonyms contain a comma: separate synonyms with ; (semicolons).")
 
         notes = value(row, "notes")
         cas = value(row, "cas_number")
@@ -302,18 +316,18 @@ def check_ingredients(report, rows):
                 report.error(tab, number, f"unii {unii!r} isn't 10 capital letters and digits.")
             elif unii in unii_seen:
                 other = unii_seen[unii]
-                report.check(tab, number, f"unii {unii} is also on {other}. If they're the same substance, they're a duplicate pair.")
+                report.warning(tab, number, f"unii {unii} is also on {other}. If they're the same substance, they're a duplicate pair.")
             else:
                 unii_seen[unii] = ident
         if (cas == "NULL" or unii == "NULL") and not notes:
-            report.check(tab, number, "cas_number or unii is NULL with no reason in notes.")
+            report.warning(tab, number, "cas_number or unii is NULL with no reason in notes.")
 
     # A synonym that is another ingredient's canonical name makes lookups ambiguous.
     for number, row in rows:
         for synonym in [s.strip() for s in value(row, "synonyms").split(";") if s.strip()]:
             owner = by_lower.get(synonym.lower())
             if owner and owner != value(row, "ingredient_id"):
-                report.check(tab, number, f"synonym {synonym!r} is the canonical name of {owner}.")
+                report.warning(tab, number, f"synonym {synonym!r} is the canonical name of {owner}.")
     return ids, canonical
 
 
@@ -359,16 +373,16 @@ def check_products(report, rows, brand_names, categories):
 
         url = value(row, "url_source")
         if url and not url.startswith(("https://", "http://")):
-            report.check(tab, number, f"url_source {url!r} doesn't start with https://.")
+            report.warning(tab, number, f"url_source {url!r} doesn't start with https://.")
         price = value(row, "price_gbp")
         if price and not PRICE.match(price):
-            report.check(tab, number, f"price_gbp {price!r} isn't in the £1.23 format.")
+            report.warning(tab, number, f"price_gbp {price!r} isn't in the £1.23 format.")
 
         per_day, per_day_source = value(row, "units_per_day"), value(row, "daily_dose_source")
         if per_day and not re.match(r"^[1-9]\d*$", per_day):
             report.error(tab, number, f"units_per_day {per_day!r} isn't a whole number.")
         if bool(per_day) != bool(per_day_source):
-            report.check(tab, number, "units_per_day and daily_dose_source should be filled in together.")
+            report.warning(tab, number, "units_per_day and daily_dose_source should be filled in together.")
 
         barcode = value(row, "barcode_ean")
         if barcode and barcode != "TBC":
@@ -382,7 +396,7 @@ def check_products(report, rows, brand_names, categories):
             elif not gs1_check_digit_ok(barcode):
                 report.error(tab, number, f"barcode_ean {barcode} has the wrong check digit. Check it against the pack.")
             if barcode in barcodes:
-                report.check(tab, number, f"barcode_ean {barcode} is also on row {barcodes[barcode]}.")
+                report.warning(tab, number, f"barcode_ean {barcode} is also on row {barcodes[barcode]}.")
             else:
                 barcodes[barcode] = number
     return ids, {value(r, "product_id"): r for _, r in filled}, reserved
@@ -463,7 +477,7 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
                 kind = "Greek letter mu" if unit[0] == GREEK_MU else "micro sign"
                 report.error(tab, number, f"unit uses the {kind}, which looks like the µ in other rows but doesn't match it. Pick µg from the dropdown.")
             elif unit == "other" and not notes:
-                report.check(tab, number, "unit is 'other' with nothing in notes to say what it is.")
+                report.warning(tab, number, "unit is 'other' with nothing in notes to say what it is.")
 
         if per:
             if per in HEADER_LEFTOVERS:
@@ -477,7 +491,7 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
         if pct:
             kind = value(ingredient, "type") if ingredient else ""
             if not PCT_NRV.match(pct):
-                report.check(tab, number, f"pct_nrv {pct!r} isn't in the usual 100% form.")
+                report.warning(tab, number, f"pct_nrv {pct!r} isn't in the usual 100% form.")
             elif kind in NO_NRV_TYPES:
                 report.error(tab, number, f"pct_nrv {pct} is filled in, but {name!r} is a {kind}, which has no NRV.")
             elif ingredient and amount and PLAIN_NUMBER.match(amount) and unit in TO_MICROGRAMS:
@@ -487,7 +501,7 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
                     nrv_amount, nrv_unit, nutrient = nrv
                     expected = float(amount) * TO_MICROGRAMS[unit] / (nrv_amount * TO_MICROGRAMS[nrv_unit]) * 100
                     if abs(expected - stated) > max(1.0, expected * 0.05):
-                        report.check(
+                        report.warning(
                             tab,
                             number,
                             f"pct_nrv {pct} doesn't match {amount} {unit} against the {nutrient} NRV of "
@@ -496,18 +510,18 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
 
         key = (product_id, name, amount, unit, per, notes)
         if product_id and name and key in seen_rows:
-            report.check(tab, number, f"same ingredient, dose and notes as row {seen_rows[key]}. Is it a duplicate?")
+            report.warning(tab, number, f"same ingredient, dose and notes as row {seen_rows[key]}. Is it a duplicate?")
         else:
             seen_rows[key] = number
 
     for product_id, number in serving_products.items():
         product = products.get(product_id, {})
         if "serving" not in value(product, "notes").lower() and not value(product, "units_per_day"):
-            report.check(tab, number, f"{product_id} uses 'per serving', but its Products row doesn't say what a serving is (in notes or units_per_day).")
+            report.warning(tab, number, f"{product_id} uses 'per serving', but its Products row doesn't say what a serving is (in notes or units_per_day).")
 
     for product_id, product in products.items():
         if product_id in with_rows and value(product, "data_source") == "TBC":
-            report.check("Products", product_ids.get(product_id), f"{product_id} has ingredient rows but data_source is TBC, so the export would publish it.")
+            report.warning("Products", product_ids.get(product_id), f"{product_id} has ingredient rows but data_source is TBC, so the export would publish it.")
     return with_rows
 
 
@@ -524,7 +538,7 @@ def check_warnings(report, rows, product_ids):
         if not text:
             report.error(tab, number, "warning_text is blank.")
         elif STATUTORY_LINE.search(text):
-            report.check(tab, number, "this is the statutory 'not a substitute for a varied diet' line, which isn't captured as a warning.")
+            report.warning(tab, number, "this is the statutory 'not a substitute for a varied diet' line, which isn't captured as a warning.")
     return ids
 
 
@@ -542,11 +556,11 @@ def check_claims(report, rows, product_ids, canonical, ingredient_rows):
         if not value(row, "claim_text"):
             report.error(tab, number, "claim_text is blank.")
         if not value(row, "source"):
-            report.check(tab, number, "source is blank.")
+            report.warning(tab, number, "source is blank.")
         if ingredient and ingredient not in canonical:
-            report.check(tab, number, f"ingredient {ingredient!r} isn't a canonical_name on the Ingredients tab.")
+            report.warning(tab, number, f"ingredient {ingredient!r} isn't a canonical_name on the Ingredients tab.")
         elif ingredient and product_id in product_ids and ingredient not in by_product[product_id]:
-            report.check(tab, number, f"{product_id} has no Product_Ingredients row for {ingredient!r}.")
+            report.warning(tab, number, f"{product_id} has no Product_Ingredients row for {ingredient!r}.")
     return ids
 
 
@@ -589,7 +603,11 @@ def plural(count: int, word: str) -> str:
 
 
 def format_report(report: Report, summary: dict, missing: list[str]) -> str:
-    lines = [f"Lagomy data check: {plural(len(report.errors), 'error')}, {plural(len(report.checks), 'check')}", ""]
+    lines = [
+        f"Lagomy data check: {plural(len(report.errors), 'error')}, "
+        f"{plural(len(report.warnings), 'warning')}, {len(report.infos)} info",
+        "",
+    ]
     for tab in missing:
         lines.append(f"Not found: {tab}.csv, so its checks were skipped.")
     if missing:
@@ -602,9 +620,9 @@ def format_report(report: Report, summary: dict, missing: list[str]) -> str:
         if not by_tab[tab]:
             continue
         lines.append(tab)
-        for finding in sorted(by_tab[tab], key=lambda f: (f.level != "error", f.row or 0)):
+        for finding in sorted(by_tab[tab], key=lambda f: (LEVELS.index(f.level), f.row or 0)):
             where = f"row {finding.row}" if finding.row else "tab"
-            lines.append(f"  {where:<9} {finding.level:<6} {finding.message}")
+            lines.append(f"  {where:<9} {finding.level.upper():<7} {finding.message}")
         lines.append("")
 
     lines += [
