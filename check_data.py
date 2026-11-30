@@ -766,7 +766,7 @@ def check_override(report, tab, number, override, dictionary):
     if same:
         report.warning(tab, number, f"nutrient_override {override!r} differs only in capitals from the nutrient {same[0]!r}, so they won't add up together.")
     else:
-        report.warning(tab, number, f"nutrient_override {override!r} isn't a nutrient on any Ingredients row. That may be fine (phosphorus is), but check the spelling.")
+        report.warning(tab, number, f"nutrient_override {override!r} isn't the nutrient of any Ingredients row. That's right for a nutrient that only comes from overrides; otherwise check the spelling.")
 
 
 def check_product_completeness(report, products, product_ids, with_rows, warned):

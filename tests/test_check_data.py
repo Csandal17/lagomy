@@ -361,7 +361,7 @@ def test_same_ingredient_twice_with_overrides_is_fine(tmp_path):
     ]
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "warning" and finding.row == 7
-    assert "nutrient_override 'phosphorus' isn't a nutrient on any Ingredients row" in finding.message
+    assert "nutrient_override 'phosphorus' isn't the nutrient of any Ingredients row" in finding.message
 
 
 def test_override_differing_only_in_capitals(tmp_path):
