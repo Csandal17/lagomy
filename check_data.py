@@ -31,7 +31,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 
 TABS = ["Products", "Ingredients", "Product_Ingredients", "Product_Warnings", "Product_Claims", "Brands", "Categories"]
@@ -188,7 +188,86 @@ def read_tab(path: Path) -> list[tuple[int, dict]]:
         return rows
 
 
-def load(folder: Path) -> tuple[dict, list[str]]:
+# Cells that must hold text, so a number there is a mistake: a barcode stored
+# as a number loses its leading zeros. Only an .xlsx file can show this; in a
+# CSV the number has already been turned into text. The .xlsx reader records
+# such cells under this key as (tab, row, column).
+NUMBER_CELLS = "number cells"
+TEXT_ONLY_COLUMNS = {"barcode_ean"}
+
+
+class SheetError(Exception):
+    """The input can't be read, so there's nothing to check."""
+
+
+def number_text(number) -> str:
+    """A number as the sheet shows it: 25.0 as 25, never 0.30000000000000004."""
+    if isinstance(number, float) and number.is_integer():
+        return str(int(number))
+    return str(number) if isinstance(number, int) else f"{number:.15g}"
+
+
+def cell_text(cell) -> str:
+    """An .xlsx cell as text, matching what Google's CSV download gives."""
+    v = cell.value
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, datetime):
+        return v.date().isoformat() if v.time() == time(0) else v.isoformat(sep=" ")
+    if isinstance(v, (date, time)):
+        return v.isoformat()
+    if isinstance(v, (int, float)):
+        style = cell.number_format or ""
+        if "%" in style:
+            return number_text(v * 100) + "%"
+        if "£" in style:
+            return f"£{v:.2f}"
+        return number_text(v)
+    return str(v)
+
+
+def read_xlsx(path: Path) -> tuple[dict, list[str]]:
+    """Every tab of a Microsoft Excel download of the whole sheet. Tabs not
+    listed in TABS (such as README) are ignored."""
+    try:
+        import openpyxl
+    except ImportError:
+        raise SheetError("Reading an .xlsx file needs openpyxl. Run it with: uv run python check_data.py ...") from None
+    try:
+        workbook = openpyxl.load_workbook(path, data_only=True)
+    except Exception as e:  # a corrupt or non-Excel file
+        raise SheetError(f"Can't open {path} as an Excel file ({e}).") from None
+
+    data, missing, numbers = {}, [], set()
+    for tab in TABS:
+        if tab not in workbook.sheetnames:
+            missing.append(tab)
+            continue
+        cells = workbook[tab].iter_rows()
+        header = [str(c.value).strip() if c.value is not None else "" for c in next(cells, ())]
+        rows = []
+        for number, row in enumerate(cells, start=2):
+            clean = {}
+            for column, cell in zip(header, row):
+                if not column:
+                    continue
+                clean[column] = cell_text(cell)
+                if column in TEXT_ONLY_COLUMNS and isinstance(cell.value, (int, float)):
+                    numbers.add((tab, number, column))
+            clean.update({column: "" for column in header if column and column not in clean})
+            if any(text.strip() for text in clean.values()):
+                rows.append((number, clean))
+        data[tab] = rows
+    if numbers:
+        data[NUMBER_CELLS] = numbers
+    return data, missing
+
+
+def read_csv_folder(folder: Path) -> tuple[dict, list[str]]:
     data, missing = {}, []
     for tab in TABS:
         path = find_tab_file(folder, tab)
@@ -197,6 +276,32 @@ def load(folder: Path) -> tuple[dict, list[str]]:
         else:
             data[tab] = read_tab(path)
     return data, missing
+
+
+def excel_files(folder: Path) -> list[Path]:
+    # Excel's own "~$name.xlsx" lock files aren't downloads.
+    return sorted(p for p in folder.glob("*.xlsx") if not p.name.startswith("~$"))
+
+
+def load(path: Path) -> tuple[dict, list[str]]:
+    """Read the sheet from a folder of per-tab CSVs, a folder holding one
+    .xlsx download, or an .xlsx file. Returns (data, missing tabs)."""
+    if path.is_file():
+        if path.suffix.lower() != ".xlsx":
+            raise SheetError(f"{path} isn't an .xlsx file. Give an .xlsx file, or the folder holding the CSV files.")
+        return read_xlsx(path)
+    if not path.is_dir():
+        raise SheetError(f"{path} doesn't exist.")
+    has_csv = any(find_tab_file(path, tab) for tab in TABS)
+    workbooks = excel_files(path)
+    if has_csv and workbooks:
+        raise SheetError(f"{path} holds both CSV files and an .xlsx file. Name the .xlsx file to check it, or move one set out.")
+    if len(workbooks) > 1:
+        names = ", ".join(p.name for p in workbooks)
+        raise SheetError(f"{path} holds more than one .xlsx file ({names}). Name the one to check.")
+    if workbooks:
+        return read_xlsx(workbooks[0])
+    return read_csv_folder(path)
 
 
 # Small helpers --------------------------------------------------------------
@@ -444,7 +549,7 @@ def check_servings(report, tab, number, row):
             report.error(tab, number, f"servings_per_day_max {most} is lower than servings_per_day {servings}.")
 
 
-def check_products(report, rows, brand_names, categories):
+def check_products(report, rows, brand_names, categories, number_cells=frozenset()):
     tab = "Products"
     reserved = 0
     filled = []
@@ -494,6 +599,8 @@ def check_products(report, rows, brand_names, categories):
         check_servings(report, tab, number, row)
 
         barcode = value(row, "barcode_ean")
+        if (tab, number, "barcode_ean") in number_cells:
+            report.error(tab, number, f"barcode_ean {barcode} is stored as a number, which drops leading zeros. Format the column as plain text and retype it.")
         if barcode and barcode != "TBC":
             if re.match(r"^\d+(\.\d+)?[eE]\+\d+$", barcode):
                 report.error(tab, number, f"barcode_ean {barcode!r} was turned into a number. Retype it as plain text.")
@@ -732,7 +839,7 @@ def run_checks(data: dict) -> tuple[Report, dict]:
     categories = {value(r, "category") for _, r in data["Categories"] if value(r, "category")} if "Categories" in data else None
     ingredient_ids, dictionary = check_ingredients(report, data["Ingredients"])
     use_servings_column(report, data["Products"])
-    product_ids, products, reserved = check_products(report, data["Products"], brand_names, categories)
+    product_ids, products, reserved = check_products(report, data["Products"], brand_names, categories, data.get(NUMBER_CELLS, frozenset()))
     with_rows = check_product_ingredients(report, data["Product_Ingredients"], product_ids, products, dictionary)
     warned = {value(r, "product_id") for _, r in data["Product_Warnings"]} if "Product_Warnings" in data else None
     check_product_completeness(report, products, product_ids, with_rows, warned)
@@ -774,7 +881,7 @@ def format_report(report: Report, summary: dict, missing: list[str]) -> str:
         "",
     ]
     for tab in missing:
-        lines.append(f"Not found: {tab}.csv, so its checks were skipped.")
+        lines.append(f"Not found: the {tab} tab, so its checks were skipped.")
     if missing:
         lines.append("")
 
@@ -805,14 +912,15 @@ def format_report(report: Report, summary: dict, missing: list[str]) -> str:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Check the Lagomy master sheet's CSV exports against the dataset's rules.")
-    parser.add_argument("folder", type=Path, help="Folder holding one CSV per tab.")
+    parser = argparse.ArgumentParser(description="Check the Lagomy master sheet against the dataset's rules.")
+    parser.add_argument("path", type=Path, help="An .xlsx download of the sheet, or a folder holding one, or a folder of per-tab CSVs.")
     args = parser.parse_args(argv)
 
-    if not args.folder.is_dir():
-        print(f"{args.folder} isn't a folder.", file=sys.stderr)
+    try:
+        data, missing = load(args.path)
+    except SheetError as e:
+        print(e, file=sys.stderr)
         return 2
-    data, missing = load(args.folder)
     absent_required = [tab for tab in REQUIRED_TABS if tab not in data]
     if absent_required:
         print(f"Can't run without these tabs: {', '.join(absent_required)}. See the top of check_data.py for how to download them.", file=sys.stderr)

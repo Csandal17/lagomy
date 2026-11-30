@@ -1,10 +1,13 @@
 """check_data.py, run on small made-up sheets with the master sheet's real headers.
 
 No real dataset is used or needed: the dataset stays out of this repository.
+Every test runs twice: once from per-tab CSV files and once from a single
+.xlsx workbook, the two ways of downloading the sheet.
 """
 
 import csv
 
+import openpyxl
 import pytest
 
 import check_data
@@ -69,7 +72,33 @@ def padded(tab, rows):
     return [list(row) + [""] * (len(HEADERS[tab]) - len(row)) for row in rows]
 
 
+FORMAT = "csv"  # set for each test by sheet_format below
+
+
+@pytest.fixture(autouse=True, params=["csv", "xlsx"])
+def sheet_format(request, monkeypatch):
+    monkeypatch.setattr(f"{__name__}.FORMAT", request.param)
+    return request.param
+
+
+def write_workbook(path, sheet):
+    """The whole sheet as one .xlsx, like File > Download > Microsoft Excel.
+    Every cell is text here, so it reads back exactly as the CSV does."""
+    workbook = openpyxl.Workbook()
+    workbook.active.title = "README"
+    workbook["README"]["A1"] = "Lagomy — UK Supplement Database Tracker"
+    for tab, rows in sheet.items():
+        worksheet = workbook.create_sheet(tab)
+        worksheet.append(HEADERS[tab])
+        for row in padded(tab, rows):
+            worksheet.append(row)
+    workbook.save(path)
+
+
 def write_sheet(folder, sheet, google_names=False):
+    if FORMAT == "xlsx":
+        write_workbook(folder / "lagomy_uk_supplement_tracker.xlsx", sheet)
+        return
     for tab, rows in sheet.items():
         name = f"lagomy_uk_supplement_tracker - {tab}.csv" if google_names else f"{tab}.csv"
         with (folder / name).open("w", newline="", encoding="utf-8") as f:
@@ -138,7 +167,7 @@ def test_missing_optional_tab_is_reported_and_skipped(tmp_path, capsys):
     del sheet["Product_Claims"]
     write_sheet(tmp_path, sheet)
     assert check_data.main([str(tmp_path)]) == 0
-    assert "Not found: Product_Claims.csv" in capsys.readouterr().out
+    assert "Not found: the Product_Claims tab" in capsys.readouterr().out
 
 
 # Product_Ingredients ------------------------------------------------------------
