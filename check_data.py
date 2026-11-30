@@ -2,27 +2,40 @@
 
 How to run it:
 
-1. In Google Sheets, open lagomy_uk_supplement_tracker. For each of these
-   tabs, open it and choose File > Download > Comma-separated values:
-   Products, Ingredients, Product_Ingredients, Product_Warnings,
-   Product_Claims, Brands, Categories.
-2. Put the downloaded files in one folder (for example sheet_export/ in
-   this repo, which .gitignore keeps out of git). Google's file names,
-   like "lagomy_uk_supplement_tracker - Products.csv", work as they are.
-3. Run:  python check_data.py sheet_export
+1. In Google Sheets, open lagomy_uk_supplement_tracker and download it,
+   either:
+   - the whole sheet as one file: File > Download > Microsoft Excel
+     (.xlsx), or
+   - each tab as CSV: open the tab and choose File > Download >
+     Comma-separated values, for Products, Ingredients,
+     Product_Ingredients, Product_Warnings, Product_Claims, Brands and
+     Categories. Google's file names, like
+     "lagomy_uk_supplement_tracker - Products.csv", work as they are.
+2. Put the download in sheet_export/ in this repo, which .gitignore keeps
+   out of git. Use one or the other: a folder holding both CSVs and an
+   .xlsx is refused, so the script never checks an old copy by mistake.
+3. Run:  uv run python check_data.py sheet_export
+   or name the file:  uv run python check_data.py sheet_export/<name>.xlsx
+   The CSV route also works with plain  python check_data.py sheet_export,
+   because it needs nothing beyond Python. Only the .xlsx route needs
+   openpyxl, which uv installs with the project.
 
-What it reports:
+What it reports, with the sheet's own row numbers (row 2 is the first row
+under the headers):
 
-- An error breaks one of the dataset's rules (a name that doesn't match
-  the dictionary, a unit that isn't on the list, a barcode whose check
-  digit is wrong). The script exits with status 1 if there are any.
-- A check is something to look at against the label. It may be correct as
-  printed (labels sometimes round % NRV their own way), so it never
-  changes the exit status.
+- ERROR: breaks one of the dataset's rules, such as a name that isn't an
+  active canonical name, a unit that isn't allowed, a barcode whose check
+  digit is wrong, or a row pointing at a retired ingredient. The script
+  exits with status 1 if there are any.
+- WARNING: worth checking against the label or the sheet, but may be right
+  as it is (labels sometimes round % NRV their own way). Never changes the
+  exit status.
+- INFO: a list to read, not a problem, such as every blank amount (the
+  app shows "not stated on label") or an ingredient that appears twice in
+  one product. Never changes the exit status.
 
-Row numbers are the sheet's own, so row 2 is the first row under the
-headers. The script only reads the files: it changes nothing, uploads
-nothing, and needs nothing beyond Python itself.
+The script only reads the download: it changes nothing and uploads
+nothing.
 """
 
 import argparse
