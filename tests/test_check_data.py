@@ -230,11 +230,13 @@ def test_amount_without_unit_or_per(tmp_path):
 
 def test_blank_amount_needs_a_reason(tmp_path):
     sheet = clean_sheet()
-    sheet["Product_Ingredients"][3] = ["P002", "turmeric", "", "", "", "", ""]
-    assert "no reason in notes" in only_finding(run(tmp_path, sheet)[0]).message
+    sheet["Product_Ingredients"][3] = ["P002", "turmeric", "", "", "", "", "", ""]
+    assert messages(run(tmp_path, sheet)[0], "error") == ["Product_Ingredients 5: amount is blank with no reason in notes."]
 
     sheet["Product_Ingredients"][3][6] = "amount not stated on label"
-    assert messages(run(tmp_path, sheet)[0]) == []
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "info" and finding.row == 5
+    assert "amount is blank for P002 'turmeric'. The app shows 'not stated on label', never zero." in finding.message
 
 
 @pytest.mark.parametrize(
@@ -309,11 +311,39 @@ def test_duplicate_row(tmp_path):
     assert "Is it a duplicate?" in only_finding(run(tmp_path, sheet)[0]).message
 
 
-def test_same_ingredient_twice_with_different_notes_is_fine(tmp_path):
-    """Multi-component packs name the component in notes."""
+def test_same_ingredient_twice_is_listed_to_confirm(tmp_path):
+    """Multi-component packs have a row per component: right, but worth confirming."""
     sheet = clean_sheet()
     sheet["Product_Ingredients"][1][6] = "AM tablet"
     sheet["Product_Ingredients"].append(["P002", "ascorbic acid", "80", "mg", "per tablet", "100%", "PM tablet"])
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "info" and finding.row == 3
+    assert "P002 has 'ascorbic acid' on rows 3, 6 with no nutrient_override" in finding.message
+
+
+def test_same_ingredient_twice_with_overrides_is_fine(tmp_path):
+    """P050: dicalcium phosphate supplies calcium on one row and phosphorus on the other."""
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(["I005", "dicalcium phosphate", "", "mineral", "", "7757-93-9", "L11K75P92J", "calcium", ""])
+    sheet["Product_Ingredients"] += [
+        ["P002", "dicalcium phosphate", "120", "mg", "per tablet", "", "", "calcium"],
+        ["P002", "dicalcium phosphate", "120", "mg", "per tablet", "", "", "phosphorus"],
+    ]
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and finding.row == 7
+    assert "nutrient_override 'phosphorus' isn't a nutrient on any Ingredients row" in finding.message
+
+
+def test_override_differing_only_in_capitals(tmp_path):
+    sheet = clean_sheet()
+    sheet["Product_Ingredients"][2][7] = "Iron"
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and "differs only in capitals from the nutrient 'iron'" in finding.message
+
+
+def test_override_naming_a_known_nutrient_is_fine(tmp_path):
+    sheet = clean_sheet()
+    sheet["Product_Ingredients"][2][7] = "vitamin C"
     assert messages(run(tmp_path, sheet)[0]) == []
 
 

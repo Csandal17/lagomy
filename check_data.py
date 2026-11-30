@@ -544,6 +544,7 @@ def check_product_ingredients(report, rows, product_ids, products, dictionary):
     tab = "Product_Ingredients"
     check_retired_ids(report, tab, rows, dictionary)
     seen_rows = {}
+    repeats = defaultdict(list)  # (product_id, ingredient_name) -> rows with no nutrient_override
     serving_products = {}
     with_rows = set()
     for number, row in rows:
@@ -573,9 +574,11 @@ def check_product_ingredients(report, rows, product_ids, products, dictionary):
                 report.error(tab, number, f"amount {amount} has no unit.")
             if not per:
                 report.error(tab, number, f"amount {amount} has no per value.")
-        elif unit or pct:
+        else:
+            report.info(tab, number, f"amount is blank for {product_id} {name!r}. The app shows 'not stated on label', never zero.")
+        if not amount and (unit or pct):
             report.error(tab, number, "unit or pct_nrv is filled in but amount is blank.")
-        elif not notes:
+        elif not amount and not notes:
             report.error(tab, number, "amount is blank with no reason in notes.")
 
         if unit:
@@ -610,17 +613,40 @@ def check_product_ingredients(report, rows, product_ids, products, dictionary):
                             f"{nrv_amount:g} {nrv_unit} ({expected:.0f}%). Check the label; if it prints {pct}, keep it.",
                         )
 
-        key = (product_id, name, amount, unit, per, notes)
+        override = value(row, "nutrient_override")
+        if override:
+            check_override(report, tab, number, override, dictionary)
+
+        key = (product_id, name, amount, unit, per, notes, override)
         if product_id and name and key in seen_rows:
             report.warning(tab, number, f"same ingredient, dose and notes as row {seen_rows[key]}. Is it a duplicate?")
         else:
             seen_rows[key] = number
+            if product_id and name and not override:
+                repeats[(product_id, name)].append(number)
 
     for product_id, number in serving_products.items():
         product = products.get(product_id, {})
         if "serving" not in value(product, "notes").lower() and not value(product, "servings_per_day"):
             report.warning(tab, number, f"{product_id} uses 'per serving', but its Products row doesn't say what a serving is (in notes or servings_per_day).")
+
+    # The same ingredient twice is right for packs with two components (P004
+    # has vitamin D3 in two tablets), but worth confirming.
+    for (product_id, name), numbers in repeats.items():
+        if len(numbers) > 1:
+            where = ", ".join(str(n) for n in numbers)
+            report.info(tab, numbers[0], f"{product_id} has {name!r} on rows {where} with no nutrient_override. Confirm they're separate components.")
     return with_rows
+
+
+def check_override(report, tab, number, override, dictionary):
+    if override in dictionary.nutrients:
+        return
+    same = [n for n in dictionary.nutrients if n.lower() == override.lower()]
+    if same:
+        report.warning(tab, number, f"nutrient_override {override!r} differs only in capitals from the nutrient {same[0]!r}, so they won't add up together.")
+    else:
+        report.warning(tab, number, f"nutrient_override {override!r} isn't a nutrient on any Ingredients row. That may be fine (phosphorus is), but check the spelling.")
 
 
 def check_product_completeness(report, products, product_ids, with_rows):
