@@ -12,13 +12,13 @@ import check_data
 HEADERS = {
     "Brands": ["brand_id", "brand_name", "website", "country", "notes"],
     "Categories": ["category"],
-    "Ingredients": ["ingredient_id", "canonical_name", "synonyms", "type", "notes", "cas_number", "unii"],
+    "Ingredients": ["ingredient_id", "canonical_name", "synonyms", "type", "notes", "cas_number", "unii", "nutrient", "status"],
     "Products": [
         "product_id", "brand_name", "product_name", "barcode_ean", "category", "form", "pack_size",
         "price_gbp", "url_source", "date_added", "notes", "data_source", "barcode_source",
-        "date_verified", "units_per_day", "daily_dose_source",
+        "date_verified", "units_per_day", "daily_dose_source", "search_aliases", "servings_per_day_max",
     ],
-    "Product_Ingredients": ["product_id", "ingredient_name", "amount", "unit", "per", "pct_nrv", "notes"],
+    "Product_Ingredients": ["product_id", "ingredient_name", "amount", "unit", "per", "pct_nrv", "notes", "nutrient_override"],
     "Product_Warnings": ["warning_id", "product_id", "warning_type", "warning_text", "notes"],
     "Product_Claims": ["claim_id", "product_id", "ingredient", "claim_text", "source"],
 }
@@ -33,10 +33,10 @@ def clean_sheet():
         "Brands": [["B001", "Vitabiotics", "https://www.vitabiotics.com", "UK", ""]],
         "Categories": [["Vitamins"], ["Minerals"]],
         "Ingredients": [
-            ["I001", "vitamin D3", "cholecalciferol; vitamin D", "vitamin", "", "67-97-0", "1C6V77QF41"],
-            ["I002", "ascorbic acid", "vitamin C", "vitamin", "", "50-81-7", "PQ6CK8PD0R"],
-            ["I003", "ferrous fumarate", "iron", "mineral", "", "141-01-5", "R5L488RY0Q"],
-            ["I004", "turmeric", "curcuma longa", "botanical", "whole botanical", "NULL", "NULL"],
+            ["I001", "vitamin D3", "cholecalciferol; vitamin D", "vitamin", "", "67-97-0", "1C6V77QF41", "vitamin D", ""],
+            ["I002", "ascorbic acid", "vitamin C", "vitamin", "", "50-81-7", "PQ6CK8PD0R", "vitamin C", ""],
+            ["I003", "ferrous fumarate", "iron", "mineral", "", "141-01-5", "R5L488RY0Q", "iron", ""],
+            ["I004", "turmeric", "curcuma longa", "botanical", "whole botanical", "NULL", "NULL", "turmeric", ""],
         ],
         "Products": [
             ["P001", "Vitabiotics", "Ultra Vitamin D 1000IU", "5021265248742", "Vitamins", "tablet", "96", "£5.10",
@@ -62,13 +62,18 @@ def clean_sheet():
     }
 
 
+def padded(tab, rows):
+    """Rows may leave out trailing blank columns."""
+    return [list(row) + [""] * (len(HEADERS[tab]) - len(row)) for row in rows]
+
+
 def write_sheet(folder, sheet, google_names=False):
     for tab, rows in sheet.items():
         name = f"lagomy_uk_supplement_tracker - {tab}.csv" if google_names else f"{tab}.csv"
         with (folder / name).open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(HEADERS[tab])
-            writer.writerows(rows)
+            writer.writerows(padded(tab, rows))
 
 
 def run(tmp_path, sheet):
@@ -450,3 +455,111 @@ def test_claim_for_an_ingredient_the_product_doesnt_have(tmp_path):
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "warning"
     assert "P002 has no Product_Ingredients row for 'vitamin D3'" in finding.message
+
+
+# Ingredients: status, nutrient and retired entries ---------------------------
+
+RETIRED = ["I005", "colecalciferol", "", "vitamin", "duplicate of I001", "", "", "", "retired"]
+
+
+def test_retired_entry_is_fine_and_counted(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(RETIRED)
+    report, summary = run(tmp_path, sheet)
+    assert messages(report) == []
+    assert summary["ingredients"] == 4 and summary["retired_ingredients"] == 1
+    assert summary["next_ids"][1] == "I006"  # a retired ID is never reused
+
+
+def test_unknown_status(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"][0][8] = "archived"
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "error" and "should be blank (active) or 'retired'" in finding.message
+
+
+def test_retired_duplicate_of_an_active_name_is_fine(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(["I005", "vitamin D3", "", "vitamin", "", "", "", "", "retired"])
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+def test_synonym_matching_a_retired_name_is_fine(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"][0][2] = "colecalciferol; vitamin D"
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+def test_blank_nutrient_is_an_error(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"][2][7] = ""
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "error" and finding.row == 4 and "nutrient is blank" in finding.message
+
+
+def test_tbc_nutrient_is_a_warning(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"][3][7] = "TBC"
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and "nutrient is TBC for 'turmeric'" in finding.message
+
+
+def test_missing_nutrient_column_is_one_error(tmp_path):
+    sheet = clean_sheet()
+    saved = HEADERS["Ingredients"]
+    HEADERS["Ingredients"] = saved[:7]
+    try:
+        sheet["Ingredients"] = [row[:7] for row in sheet["Ingredients"]]
+        finding = only_finding(run(tmp_path, sheet)[0])
+    finally:
+        HEADERS["Ingredients"] = saved
+    assert finding.level == "error" and finding.row is None and "no nutrient column" in finding.message
+
+
+def test_ingredient_row_naming_a_retired_ingredient(tmp_path):
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(RETIRED)
+    sheet["Product_Ingredients"][0][1] = "colecalciferol"
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "error" and finding.row == 2
+    assert "is retired ingredient I005" in finding.message
+
+
+def test_row_pointing_at_a_retired_id(tmp_path):
+    """The sheet's tabs have no ingredient_id, but a tab that carries one is checked too."""
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(RETIRED)
+    write_sheet(tmp_path, sheet)
+    data, _ = check_data.load(tmp_path)
+    data["Product_Ingredients"][0][1]["ingredient_id"] = "I005"
+    data["Product_Ingredients"][1][1]["ingredient_id"] = "I002"
+    report, _ = check_data.run_checks(data)
+    finding = only_finding(report)
+    assert finding.row == 2 and "ingredient_id I005 is a retired ingredient" in finding.message
+
+
+# Claims: ingredient names -----------------------------------------------------
+
+
+def test_claim_with_several_ingredients(tmp_path):
+    sheet = clean_sheet()
+    sheet["Product_Claims"][0][2] = "ascorbic acid; ferrous fumarate"
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+@pytest.mark.parametrize(
+    "cell, expected",
+    [
+        ("ascorbic acid; iron", "'iron' is a synonym. Use the canonical name 'ferrous fumarate'"),
+        ("Ascorbic acid", "differs only in capitals"),
+        ("zinc", "isn't a canonical_name"),
+        ("colecalciferol", "is retired ingredient I005"),
+    ],
+)
+def test_claim_ingredient_must_be_an_active_canonical_name(tmp_path, cell, expected):
+    sheet = clean_sheet()
+    sheet["Ingredients"].append(RETIRED)
+    sheet["Product_Claims"][0][2] = cell
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "error" and expected in finding.message

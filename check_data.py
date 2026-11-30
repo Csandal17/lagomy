@@ -206,6 +206,10 @@ def value(row: dict, column: str) -> str:
     return (row.get(column) or "").strip()
 
 
+def columns_of(rows) -> set[str]:
+    return {column for _, row in rows for column in row}
+
+
 def normalise(name: str) -> str:
     return " ".join(name.lower().replace("-", " ").split())
 
@@ -281,22 +285,56 @@ def check_brands(report, rows):
     return ids, {value(r, "brand_name") for _, r in rows if value(r, "brand_name")}
 
 
-def check_ingredients(report, rows):
+@dataclass
+class Dictionary:
+    """What the Ingredients tab says, for checking the other tabs against it."""
+
+    active: dict  # canonical_name -> row, for active entries only
+    retired_names: dict  # canonical_name -> ingredient_id, for retired names no active entry uses
+    retired_ids: set
+    nutrients: set  # every nutrient value on the tab, apart from TBC
+
+
+def is_retired(row: dict) -> bool:
+    return value(row, "status") == "retired"
+
+
+def check_ingredients(report, rows) -> tuple[dict, Dictionary]:
     tab = "Ingredients"
     ids = check_ids(report, tab, rows, "ingredient_id", "I")
-    canonical = {}
-    by_lower = {}
+    has_nutrient = "nutrient" in columns_of(rows)
+    if rows and not has_nutrient:
+        report.error(tab, None, "there's no nutrient column, so forms can't be grouped into totals.")
+
+    active = {}
+    by_lower = {}  # lower-case canonical name -> ingredient_id, active entries only
+    retired = []
     unii_seen = {}
     for number, row in rows:
         check_spaces(report, tab, number, row)
         ident, name = value(row, "ingredient_id"), value(row, "canonical_name")
+        status = value(row, "status")
+        if status not in ("", "retired"):
+            report.error(tab, number, f"status {status!r} should be blank (active) or 'retired'.")
         if not name:
             report.error(tab, number, "canonical_name is blank.")
-        elif name.lower() in by_lower:
+        if is_retired(row):
+            # Kept only so its ID is never reused: nothing else about it matters.
+            if name:
+                retired.append((name, ident))
+            continue
+        if name and name.lower() in by_lower:
             report.error(tab, number, f"canonical_name {name!r} is already used by {by_lower[name.lower()]}.")
-        else:
-            canonical[name] = row
+        elif name:
+            active[name] = row
             by_lower[name.lower()] = ident
+
+        if has_nutrient:
+            nutrient = value(row, "nutrient")
+            if not nutrient:
+                report.error(tab, number, "nutrient is blank. Say which nutrient this counts towards, or TBC if it isn't decided.")
+            elif nutrient == "TBC":
+                report.warning(tab, number, f"nutrient is TBC for {name!r}.")
 
         kind = value(row, "type")
         if kind and kind not in INGREDIENT_TYPES:
@@ -327,13 +365,48 @@ def check_ingredients(report, rows):
         if (cas == "NULL" or unii == "NULL") and not notes:
             report.warning(tab, number, "cas_number or unii is NULL with no reason in notes.")
 
-    # A synonym that is another ingredient's canonical name makes lookups ambiguous.
+    # A synonym that is another active ingredient's canonical name makes lookups ambiguous.
     for number, row in rows:
+        if is_retired(row):
+            continue
         for synonym in [s.strip() for s in value(row, "synonyms").split(";") if s.strip()]:
             owner = by_lower.get(synonym.lower())
             if owner and owner != value(row, "ingredient_id"):
                 report.warning(tab, number, f"synonym {synonym!r} is the canonical name of {owner}.")
-    return ids, canonical
+
+    dictionary = Dictionary(
+        active=active,
+        retired_names={name: ident for name, ident in retired if name not in active},
+        retired_ids={value(r, "ingredient_id") for _, r in rows if is_retired(r)},
+        nutrients={value(r, "nutrient") for _, r in rows if value(r, "nutrient") not in ("", "TBC")},
+    )
+    return ids, dictionary
+
+
+def name_problem(name: str, dictionary: Dictionary) -> str | None:
+    """Why an ingredient name isn't an active canonical name, or None if it is."""
+    if name in dictionary.active:
+        return None
+    if name in dictionary.retired_names:
+        return (
+            f"{name!r} is retired ingredient {dictionary.retired_names[name]}, kept only so its ID isn't reused. "
+            "Use the active entry for this ingredient."
+        )
+    for canonical in dictionary.active:
+        if canonical.lower() == name.lower():
+            return f"{name!r} differs only in capitals from the dictionary's {canonical!r}."
+    for canonical, row in dictionary.active.items():
+        if name.lower() in (s.strip().lower() for s in value(row, "synonyms").split(";")):
+            return f"{name!r} is a synonym. Use the canonical name {canonical!r}."
+    return f"{name!r} isn't a canonical_name on the Ingredients tab."
+
+
+def check_retired_ids(report, tab, rows, dictionary):
+    """Tabs that carry an ingredient_id column must not point at a retired entry."""
+    for number, row in rows:
+        ident = value(row, "ingredient_id")
+        if ident in dictionary.retired_ids:
+            report.error(tab, number, f"ingredient_id {ident} is a retired ingredient. Use the active entry for this ingredient.")
 
 
 def check_products(report, rows, brand_names, categories):
@@ -436,16 +509,9 @@ def check_unit(report, tab, number, unit):
         report.error(tab, number, f"unit {unit!r} isn't allowed. Use one of: {allowed}.")
 
 
-def check_product_ingredients(report, rows, product_ids, products, canonical):
+def check_product_ingredients(report, rows, product_ids, products, dictionary):
     tab = "Product_Ingredients"
-    synonym_owner = {}
-    lower_canonical = {}
-    for name, row in canonical.items():
-        lower_canonical[name.lower()] = name
-        for synonym in value(row, "synonyms").split(";"):
-            if synonym.strip():
-                synonym_owner.setdefault(synonym.strip().lower(), name)
-
+    check_retired_ids(report, tab, rows, dictionary)
     seen_rows = {}
     serving_products = {}
     with_rows = set()
@@ -462,16 +528,11 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
         else:
             with_rows.add(product_id)
 
-        ingredient = canonical.get(name)
+        ingredient = dictionary.active.get(name)
         if not name:
             report.error(tab, number, "ingredient_name is blank.")
         elif ingredient is None:
-            if name.lower() in lower_canonical:
-                report.error(tab, number, f"ingredient_name {name!r} differs only in capitals from the dictionary's {lower_canonical[name.lower()]!r}.")
-            elif name.lower() in synonym_owner:
-                report.error(tab, number, f"ingredient_name {name!r} is a synonym. Use the canonical name {synonym_owner[name.lower()]!r}.")
-            else:
-                report.error(tab, number, f"ingredient_name {name!r} isn't a canonical_name on the Ingredients tab.")
+            report.error(tab, number, f"ingredient_name {name_problem(name, dictionary)}")
 
         # Amount, unit and per go together.
         if amount:
@@ -552,25 +613,29 @@ def check_warnings(report, rows, product_ids):
     return ids
 
 
-def check_claims(report, rows, product_ids, canonical, ingredient_rows):
+def check_claims(report, rows, product_ids, dictionary, ingredient_rows):
     tab = "Product_Claims"
     ids = check_ids(report, tab, rows, "claim_id", "C")
+    check_retired_ids(report, tab, rows, dictionary)
     by_product = defaultdict(set)
     for _, row in ingredient_rows:
         by_product[value(row, "product_id")].add(value(row, "ingredient_name"))
     for number, row in rows:
         check_spaces(report, tab, number, row)
-        product_id, ingredient = value(row, "product_id"), value(row, "ingredient")
+        product_id = value(row, "product_id")
+        names = [n.strip() for n in value(row, "ingredient").split(";") if n.strip()]
         if product_id not in product_ids:
             report.error(tab, number, f"product_id {product_id!r} isn't on the Products tab.")
         if not value(row, "claim_text"):
             report.error(tab, number, "claim_text is blank.")
         if not value(row, "source"):
             report.warning(tab, number, "source is blank.")
-        if ingredient and ingredient not in canonical:
-            report.warning(tab, number, f"ingredient {ingredient!r} isn't a canonical_name on the Ingredients tab.")
-        elif ingredient and product_id in product_ids and ingredient not in by_product[product_id]:
-            report.warning(tab, number, f"{product_id} has no Product_Ingredients row for {ingredient!r}.")
+        for name in names:
+            problem = name_problem(name, dictionary)
+            if problem:
+                report.error(tab, number, f"ingredient {problem}")
+            elif product_id in product_ids and name not in by_product[product_id]:
+                report.warning(tab, number, f"{product_id} has no Product_Ingredients row for {name!r}.")
     return ids
 
 
@@ -581,19 +646,22 @@ def run_checks(data: dict) -> tuple[Report, dict]:
     report = Report()
     brand_ids, brand_names = check_brands(report, data["Brands"]) if "Brands" in data else ({}, None)
     categories = {value(r, "category") for _, r in data["Categories"] if value(r, "category")} if "Categories" in data else None
-    ingredient_ids, canonical = check_ingredients(report, data["Ingredients"])
+    ingredient_ids, dictionary = check_ingredients(report, data["Ingredients"])
     product_ids, products, reserved = check_products(report, data["Products"], brand_names, categories)
-    with_rows = check_product_ingredients(report, data["Product_Ingredients"], product_ids, products, canonical)
+    with_rows = check_product_ingredients(report, data["Product_Ingredients"], product_ids, products, dictionary)
     warning_ids = check_warnings(report, data["Product_Warnings"], product_ids) if "Product_Warnings" in data else {}
-    claim_ids = check_claims(report, data["Product_Claims"], product_ids, canonical, data["Product_Ingredients"]) if "Product_Claims" in data else {}
+    claim_ids = check_claims(report, data["Product_Claims"], product_ids, dictionary, data["Product_Ingredients"]) if "Product_Claims" in data else {}
+    if "Product_Warnings" in data:
+        check_retired_ids(report, "Product_Warnings", data["Product_Warnings"], dictionary)
 
     used = {value(r, "ingredient_name") for _, r in data["Product_Ingredients"]}
     summary = {
         "products": len(products),
         "detailed": len(with_rows),
         "reserved": reserved,
-        "ingredients": len(canonical),
-        "unused_ingredients": len([n for n in canonical if n not in used]),
+        "ingredients": len(dictionary.active),
+        "retired_ingredients": len(dictionary.retired_ids),
+        "unused_ingredients": len([n for n in dictionary.active if n not in used]),
         "ingredient_rows": len(data["Product_Ingredients"]),
         "warnings": len(data.get("Product_Warnings", [])),
         "claims": len(data.get("Product_Claims", [])),
@@ -639,7 +707,8 @@ def format_report(report: Report, summary: dict, missing: list[str]) -> str:
         "Summary",
         f"  Products: {summary['products']} ({summary['detailed']} with ingredient rows)"
         + (f", plus {plural(summary['reserved'], 'empty numbered row')}" if summary["reserved"] else ""),
-        f"  Ingredients: {summary['ingredients']} ({summary['unused_ingredients']} not used by any product)",
+        f"  Ingredients: {summary['ingredients']} active ({summary['unused_ingredients']} not used by any product)"
+        + (f", plus {summary['retired_ingredients']} retired" if summary["retired_ingredients"] else ""),
         f"  Ingredient rows: {summary['ingredient_rows']}",
         f"  Warnings: {summary['warnings']}",
         f"  Claims: {summary['claims']}",
