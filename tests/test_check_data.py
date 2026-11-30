@@ -16,7 +16,7 @@ HEADERS = {
     "Products": [
         "product_id", "brand_name", "product_name", "barcode_ean", "category", "form", "pack_size",
         "price_gbp", "url_source", "date_added", "notes", "data_source", "barcode_source",
-        "date_verified", "units_per_day", "daily_dose_source", "search_aliases", "servings_per_day_max",
+        "date_verified", "servings_per_day", "daily_dose_source", "search_aliases", "servings_per_day_max",
     ],
     "Product_Ingredients": ["product_id", "ingredient_name", "amount", "unit", "per", "pct_nrv", "notes", "nutrient_override"],
     "Product_Warnings": ["warning_id", "product_id", "warning_type", "warning_text", "notes"],
@@ -29,7 +29,7 @@ GREEK_MU = "μ"
 
 def clean_sheet():
     """A small sheet that follows every rule, based on real rows."""
-    return {
+    sheet = {
         "Brands": [["B001", "Vitabiotics", "https://www.vitabiotics.com", "UK", ""]],
         "Categories": [["Vitamins"], ["Minerals"]],
         "Ingredients": [
@@ -60,6 +60,7 @@ def clean_sheet():
             ["C001", "P002", "ascorbic acid", "Vitamin C contributes to the normal function of the immune system", "label"],
         ],
     }
+    return {tab: padded(tab, rows) for tab, rows in sheet.items()}
 
 
 def padded(tab, rows):
@@ -253,16 +254,16 @@ def test_per_values(tmp_path, per, expected):
 
 def test_per_serving_needs_the_serving_on_the_product(tmp_path):
     sheet = clean_sheet()
-    sheet["Products"][1][14] = ""  # units_per_day
+    sheet["Products"][1][14] = ""  # servings_per_day
     sheet["Products"][1][15] = ""  # daily_dose_source
     for row in sheet["Product_Ingredients"][1:]:
         row[4] = "per serving"
-    finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "warning"
-    assert "doesn't say what a serving is" in finding.message
+    found = messages(run(tmp_path, sheet)[0], "warning")
+    assert any("doesn't say what a serving is" in m for m in found), found
 
     sheet["Products"][1][10] = "serving = 2 tablets daily"
-    assert messages(run(tmp_path, sheet)[0]) == []
+    found = messages(run(tmp_path, sheet)[0])
+    assert not any("doesn't say what a serving is" in m for m in found), found
 
 
 def test_pct_nrv_on_a_botanical_is_an_error(tmp_path):
@@ -318,7 +319,7 @@ def test_same_ingredient_twice_with_different_notes_is_fine(tmp_path):
 
 def test_ingredient_row_for_unknown_product(tmp_path):
     sheet = clean_sheet()
-    sheet["Product_Ingredients"][0][0] = "P099"
+    sheet["Product_Ingredients"].append(["P099", "ascorbic acid", "80", "mg", "per tablet", "100%", ""])
     assert "P099 isn't on the Products tab" in only_finding(run(tmp_path, sheet)[0]).message
 
 
@@ -351,7 +352,7 @@ def test_barcode_used_twice(tmp_path):
     sheet = clean_sheet()
     sheet["Products"][1][3] = sheet["Products"][0][3]
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.level == "warning" and "is also on row 2" in finding.message
+    assert finding.level == "error" and "is also on row 2" in finding.message
 
 
 def test_tbc_barcode_is_fine(tmp_path):
@@ -563,3 +564,98 @@ def test_claim_ingredient_must_be_an_active_canonical_name(tmp_path, cell, expec
     sheet["Product_Claims"][0][2] = cell
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "error" and expected in finding.message
+
+
+# Products: servings, provenance and stubs ------------------------------------
+
+SERVINGS, SOURCE, ALIASES, MAX = 14, 15, 16, 17
+STUB = ["P004", "Vitabiotics", "Ultra Zinc", "TBC", "Minerals", "tablet", "", "", "", "2026-11-21", "", "TBC", "TBC", ""]
+
+
+def test_old_units_per_day_header_still_works(tmp_path, monkeypatch):
+    headers = list(HEADERS["Products"])
+    headers[SERVINGS] = "units_per_day"
+    monkeypatch.setitem(HEADERS, "Products", headers)
+    finding = only_finding(run(tmp_path, clean_sheet())[0])
+    assert finding.level == "info" and "still called units_per_day" in finding.message
+
+    sheet = clean_sheet()
+    sheet["Products"][0][SERVINGS] = "one"
+    assert any("servings_per_day 'one' isn't a whole number" in m for m in messages(run(tmp_path, sheet)[0], "error"))
+
+
+def test_both_servings_headers_is_a_warning(tmp_path, monkeypatch):
+    monkeypatch.setitem(HEADERS, "Products", HEADERS["Products"] + ["units_per_day"])
+    finding = only_finding(run(tmp_path, clean_sheet())[0])
+    assert finding.level == "warning" and "has both units_per_day and servings_per_day" in finding.message
+
+
+def test_search_aliases_are_read_without_findings(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"][0][ALIASES] = "Ultra D3; Vitabiotics D 1000"
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+@pytest.mark.parametrize("column", [11, 12, 13])
+def test_published_product_needs_provenance(tmp_path, column):
+    sheet = clean_sheet()
+    name = HEADERS["Products"][column]
+    sheet["Products"][0][column] = ""
+    errors = messages(run(tmp_path, sheet)[0], "error")
+    assert errors == [f"Products 2: P001 has ingredient rows but {name} is blank."]
+
+
+def test_published_product_with_blank_servings(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"][0][SERVINGS] = ""
+    sheet["Products"][0][SOURCE] = ""
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and "servings_per_day is blank" in finding.message
+
+
+def test_daily_dose_source_without_servings(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"].append(STUB + ["", "label_photo"])
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and finding.row == 5
+    assert "daily_dose_source is filled in but servings_per_day is blank" in finding.message
+
+
+def test_servings_without_daily_dose_source(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"][0][SOURCE] = ""
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and "daily_dose_source is blank" in finding.message
+
+
+def test_servings_range_is_fine(tmp_path):
+    """P029: 'one or two tablets per day' is servings 1, max 2."""
+    sheet = clean_sheet()
+    sheet["Products"][0][MAX] = "2"
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+@pytest.mark.parametrize(
+    "servings, most, expected",
+    [
+        ("2", "1", "servings_per_day_max 1 is lower than servings_per_day 2"),
+        ("", "2", "servings_per_day_max is filled in but servings_per_day is blank"),
+        ("1", "two", "servings_per_day_max 'two' isn't a whole number"),
+    ],
+)
+def test_bad_servings_range(tmp_path, servings, most, expected):
+    sheet = clean_sheet()
+    sheet["Products"][0][SERVINGS] = servings
+    sheet["Products"][0][MAX] = most
+    errors = messages(run(tmp_path, sheet)[0], "error")
+    assert any(expected in m for m in errors), errors
+
+
+def test_stub_without_ingredient_rows(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"].append(STUB)
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+    sheet["Products"][-1][11] = "brand_website"
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and "P004 has no ingredient rows, but data_source is brand_website" in finding.message

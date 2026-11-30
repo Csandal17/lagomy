@@ -409,6 +409,41 @@ def check_retired_ids(report, tab, rows, dictionary):
             report.error(tab, number, f"ingredient_id {ident} is a retired ingredient. Use the active entry for this ingredient.")
 
 
+def use_servings_column(report, rows):
+    """The sheet's units_per_day is being renamed servings_per_day (it counts
+    servings, not tablets). Accept either, and check it as servings_per_day."""
+    columns = columns_of(rows)
+    if "units_per_day" not in columns:
+        return
+    if "servings_per_day" in columns:
+        report.warning("Products", None, "has both units_per_day and servings_per_day columns. Only servings_per_day is checked; delete the other.")
+    else:
+        report.info("Products", None, "the servings column is still called units_per_day. It's checked here as servings_per_day.")
+        for _, row in rows:
+            row["servings_per_day"] = row.pop("units_per_day", "")
+
+
+WHOLE_NUMBER = re.compile(r"^[1-9]\d*$")
+
+
+def check_servings(report, tab, number, row):
+    servings, most = value(row, "servings_per_day"), value(row, "servings_per_day_max")
+    source = value(row, "daily_dose_source")
+    if servings and not WHOLE_NUMBER.match(servings):
+        report.error(tab, number, f"servings_per_day {servings!r} isn't a whole number.")
+    if servings and not source:
+        report.warning(tab, number, "servings_per_day is filled in but daily_dose_source is blank.")
+    if source and not servings:
+        report.warning(tab, number, "daily_dose_source is filled in but servings_per_day is blank.")
+    if most:
+        if not WHOLE_NUMBER.match(most):
+            report.error(tab, number, f"servings_per_day_max {most!r} isn't a whole number.")
+        elif not servings:
+            report.error(tab, number, "servings_per_day_max is filled in but servings_per_day is blank. Put the lower number of the label's range in servings_per_day.")
+        elif WHOLE_NUMBER.match(servings) and int(most) < int(servings):
+            report.error(tab, number, f"servings_per_day_max {most} is lower than servings_per_day {servings}.")
+
+
 def check_products(report, rows, brand_names, categories):
     tab = "Products"
     reserved = 0
@@ -456,11 +491,7 @@ def check_products(report, rows, brand_names, categories):
         if price and not PRICE.match(price):
             report.warning(tab, number, f"price_gbp {price!r} isn't in the £1.23 format.")
 
-        per_day, per_day_source = value(row, "units_per_day"), value(row, "daily_dose_source")
-        if per_day and not re.match(r"^[1-9]\d*$", per_day):
-            report.error(tab, number, f"units_per_day {per_day!r} isn't a whole number.")
-        if bool(per_day) != bool(per_day_source):
-            report.warning(tab, number, "units_per_day and daily_dose_source should be filled in together.")
+        check_servings(report, tab, number, row)
 
         barcode = value(row, "barcode_ean")
         if barcode and barcode != "TBC":
@@ -474,7 +505,7 @@ def check_products(report, rows, brand_names, categories):
             elif not gs1_check_digit_ok(barcode):
                 report.error(tab, number, f"barcode_ean {barcode} has the wrong check digit. Check it against the pack.")
             if barcode in barcodes:
-                report.warning(tab, number, f"barcode_ean {barcode} is also on row {barcodes[barcode]}.")
+                report.error(tab, number, f"barcode_ean {barcode} is also on row {barcodes[barcode]}.")
             else:
                 barcodes[barcode] = number
     return ids, {value(r, "product_id"): r for _, r in filled}, reserved
@@ -587,13 +618,29 @@ def check_product_ingredients(report, rows, product_ids, products, dictionary):
 
     for product_id, number in serving_products.items():
         product = products.get(product_id, {})
-        if "serving" not in value(product, "notes").lower() and not value(product, "units_per_day"):
-            report.warning(tab, number, f"{product_id} uses 'per serving', but its Products row doesn't say what a serving is (in notes or units_per_day).")
-
-    for product_id, product in products.items():
-        if product_id in with_rows and value(product, "data_source") == "TBC":
-            report.warning("Products", product_ids.get(product_id), f"{product_id} has ingredient rows but data_source is TBC, so the export would publish it.")
+        if "serving" not in value(product, "notes").lower() and not value(product, "servings_per_day"):
+            report.warning(tab, number, f"{product_id} uses 'per serving', but its Products row doesn't say what a serving is (in notes or servings_per_day).")
     return with_rows
+
+
+def check_product_completeness(report, products, product_ids, with_rows):
+    """Products that have ingredient rows are published, so they need their
+    provenance and servings. Products without them are stubs, marked TBC."""
+    tab = "Products"
+    for product_id, product in products.items():
+        number = product_ids.get(product_id)
+        source = value(product, "data_source")
+        if product_id not in with_rows:
+            if source != "TBC":
+                report.warning(tab, number, f"{product_id} has no ingredient rows, but data_source is {source or 'blank'}, not TBC.")
+            continue
+        if source == "TBC":
+            report.warning(tab, number, f"{product_id} has ingredient rows but data_source is TBC, so the export would publish it.")
+        blank = [c for c in ("data_source", "barcode_source", "date_verified") if not value(product, c)]
+        if blank:
+            report.error(tab, number, f"{product_id} has ingredient rows but {' and '.join(blank)} {'is' if len(blank) == 1 else 'are'} blank.")
+        if not value(product, "servings_per_day"):
+            report.warning(tab, number, f"{product_id} has ingredient rows but servings_per_day is blank, so daily amounts can't be worked out.")
 
 
 def check_warnings(report, rows, product_ids):
@@ -647,8 +694,10 @@ def run_checks(data: dict) -> tuple[Report, dict]:
     brand_ids, brand_names = check_brands(report, data["Brands"]) if "Brands" in data else ({}, None)
     categories = {value(r, "category") for _, r in data["Categories"] if value(r, "category")} if "Categories" in data else None
     ingredient_ids, dictionary = check_ingredients(report, data["Ingredients"])
+    use_servings_column(report, data["Products"])
     product_ids, products, reserved = check_products(report, data["Products"], brand_names, categories)
     with_rows = check_product_ingredients(report, data["Product_Ingredients"], product_ids, products, dictionary)
+    check_product_completeness(report, products, product_ids, with_rows)
     warning_ids = check_warnings(report, data["Product_Warnings"], product_ids) if "Product_Warnings" in data else {}
     claim_ids = check_claims(report, data["Product_Claims"], product_ids, dictionary, data["Product_Ingredients"]) if "Product_Claims" in data else {}
     if "Product_Warnings" in data:
