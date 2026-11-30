@@ -55,6 +55,7 @@ def clean_sheet():
         ],
         "Product_Warnings": [
             ["W001", "P002", "contains_caution", "Contains iron, which if taken in excess may be harmful to very young children", ""],
+            ["W002", "P001", "upper_limit", "Do not exceed the stated recommended daily intake", ""],
         ],
         "Product_Claims": [
             ["C001", "P002", "ascorbic acid", "Vitamin C contributes to the normal function of the immune system", "label"],
@@ -102,7 +103,7 @@ def test_clean_sheet_has_no_findings(tmp_path):
     assert summary["products"] == 2
     assert summary["detailed"] == 2
     assert summary["reserved"] == 1
-    assert summary["next_ids"] == ["P003", "I005", "W002", "C002", "B002"]
+    assert summary["next_ids"] == ["P003", "I005", "W003", "C002", "B002"]
 
 
 def test_google_download_names_are_found(tmp_path):
@@ -471,9 +472,9 @@ def test_duplicate_canonical_name(tmp_path):
 
 def test_warning_type_and_statutory_line(tmp_path):
     sheet = clean_sheet()
-    sheet["Product_Warnings"].append(["W002", "P002", "general", "Keep out of reach of children", ""])
+    sheet["Product_Warnings"].append(["W003", "P002", "general", "Keep out of reach of children", ""])
     sheet["Product_Warnings"].append(
-        ["W003", "P002", "other", "Food supplements should not be used as a substitute for a varied and balanced diet", ""]
+        ["W004", "P002", "other", "Food supplements should not be used as a substitute for a varied and balanced diet", ""]
     )
     report = run(tmp_path, sheet)[0]
     assert any("warning_type 'general'" in m for m in messages(report, "error"))
@@ -495,7 +496,7 @@ RETIRED = ["I005", "colecalciferol", "", "vitamin", "duplicate of I001", "", "",
 
 def test_retired_entry_is_fine_and_counted(tmp_path):
     sheet = clean_sheet()
-    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"].append(list(RETIRED))
     report, summary = run(tmp_path, sheet)
     assert messages(report) == []
     assert summary["ingredients"] == 4 and summary["retired_ingredients"] == 1
@@ -517,7 +518,7 @@ def test_retired_duplicate_of_an_active_name_is_fine(tmp_path):
 
 def test_synonym_matching_a_retired_name_is_fine(tmp_path):
     sheet = clean_sheet()
-    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"].append(list(RETIRED))
     sheet["Ingredients"][0][2] = "colecalciferol; vitamin D"
     assert messages(run(tmp_path, sheet)[0]) == []
 
@@ -550,7 +551,7 @@ def test_missing_nutrient_column_is_one_error(tmp_path):
 
 def test_ingredient_row_naming_a_retired_ingredient(tmp_path):
     sheet = clean_sheet()
-    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"].append(list(RETIRED))
     sheet["Product_Ingredients"][0][1] = "colecalciferol"
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "error" and finding.row == 2
@@ -560,7 +561,7 @@ def test_ingredient_row_naming_a_retired_ingredient(tmp_path):
 def test_row_pointing_at_a_retired_id(tmp_path):
     """The sheet's tabs have no ingredient_id, but a tab that carries one is checked too."""
     sheet = clean_sheet()
-    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"].append(list(RETIRED))
     write_sheet(tmp_path, sheet)
     data, _ = check_data.load(tmp_path)
     data["Product_Ingredients"][0][1]["ingredient_id"] = "I005"
@@ -590,7 +591,7 @@ def test_claim_with_several_ingredients(tmp_path):
 )
 def test_claim_ingredient_must_be_an_active_canonical_name(tmp_path, cell, expected):
     sheet = clean_sheet()
-    sheet["Ingredients"].append(RETIRED)
+    sheet["Ingredients"].append(list(RETIRED))
     sheet["Product_Claims"][0][2] = cell
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "error" and expected in finding.message
@@ -683,9 +684,58 @@ def test_bad_servings_range(tmp_path, servings, most, expected):
 
 def test_stub_without_ingredient_rows(tmp_path):
     sheet = clean_sheet()
-    sheet["Products"].append(STUB)
+    sheet["Products"].append(list(STUB))
     assert messages(run(tmp_path, sheet)[0]) == []
 
     sheet["Products"][-1][11] = "brand_website"
     finding = only_finding(run(tmp_path, sheet)[0])
     assert finding.level == "warning" and "P004 has no ingredient rows, but data_source is brand_website" in finding.message
+
+
+# Warnings and claims: coverage -------------------------------------------------
+
+
+def test_published_product_with_no_warnings(tmp_path):
+    sheet = clean_sheet()
+    sheet["Product_Warnings"] = [row for row in sheet["Product_Warnings"] if row[1] != "P001"]
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and finding.row == 2
+    assert "P001 has ingredient rows but no Product_Warnings rows" in finding.message
+
+
+def test_stub_needs_no_warnings(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"].append(list(STUB))
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+@pytest.mark.parametrize("kind", sorted(check_data.WARNING_TYPES))
+def test_every_warning_type_is_accepted(tmp_path, kind):
+    sheet = clean_sheet()
+    sheet["Product_Warnings"][1][2] = kind
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+def test_same_warning_text_twice_for_one_product(tmp_path):
+    sheet = clean_sheet()
+    text = sheet["Product_Warnings"][0][3]
+    sheet["Product_Warnings"].append(["W003", "P002", "population", text, "dual-tagged"])
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "info" and finding.row == 4
+    assert "same warning_text as row 2 for P002" in finding.message
+
+
+def test_same_warning_text_on_two_products_is_fine(tmp_path):
+    sheet = clean_sheet()
+    text = sheet["Product_Warnings"][0][3]
+    sheet["Product_Warnings"].append(["W003", "P001", "contains_caution", text, ""])
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+def test_claim_for_a_product_with_no_ingredient_rows(tmp_path):
+    sheet = clean_sheet()
+    sheet["Products"].append(list(STUB))
+    sheet["Product_Claims"].append(["C002", "P004", "ascorbic acid", "Vitamin C contributes to normal collagen formation", "label"])
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and finding.row == 3
+    assert "P004 has a claim but no ingredient rows" in finding.message

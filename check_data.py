@@ -649,7 +649,7 @@ def check_override(report, tab, number, override, dictionary):
         report.warning(tab, number, f"nutrient_override {override!r} isn't a nutrient on any Ingredients row. That may be fine (phosphorus is), but check the spelling.")
 
 
-def check_product_completeness(report, products, product_ids, with_rows):
+def check_product_completeness(report, products, product_ids, with_rows, warned):
     """Products that have ingredient rows are published, so they need their
     provenance and servings. Products without them are stubs, marked TBC."""
     tab = "Products"
@@ -667,11 +667,14 @@ def check_product_completeness(report, products, product_ids, with_rows):
             report.error(tab, number, f"{product_id} has ingredient rows but {' and '.join(blank)} {'is' if len(blank) == 1 else 'are'} blank.")
         if not value(product, "servings_per_day"):
             report.warning(tab, number, f"{product_id} has ingredient rows but servings_per_day is blank, so daily amounts can't be worked out.")
+        if warned is not None and product_id not in warned:
+            report.warning(tab, number, f"{product_id} has ingredient rows but no Product_Warnings rows.")
 
 
 def check_warnings(report, rows, product_ids):
     tab = "Product_Warnings"
     ids = check_ids(report, tab, rows, "warning_id", "W")
+    texts = {}  # (product_id, warning_text) -> first row
     for number, row in rows:
         check_spaces(report, tab, number, row)
         product_id, kind, text = value(row, "product_id"), value(row, "warning_type"), value(row, "warning_text")
@@ -683,6 +686,11 @@ def check_warnings(report, rows, product_ids):
             report.error(tab, number, "warning_text is blank.")
         elif STATUTORY_LINE.search(text):
             report.warning(tab, number, "this is the statutory 'not a substitute for a varied diet' line, which isn't captured as a warning.")
+        if text and (product_id, text) in texts:
+            first = texts[(product_id, text)]
+            report.info(tab, number, f"same warning_text as row {first} for {product_id}. Fine if it's tagged twice on purpose; the app shows it once.")
+        elif text:
+            texts[(product_id, text)] = number
     return ids
 
 
@@ -703,11 +711,14 @@ def check_claims(report, rows, product_ids, dictionary, ingredient_rows):
             report.error(tab, number, "claim_text is blank.")
         if not value(row, "source"):
             report.warning(tab, number, "source is blank.")
+        detailed = product_id in product_ids and bool(by_product[product_id])
+        if product_id in product_ids and not detailed:
+            report.warning(tab, number, f"{product_id} has a claim but no ingredient rows.")
         for name in names:
             problem = name_problem(name, dictionary)
             if problem:
                 report.error(tab, number, f"ingredient {problem}")
-            elif product_id in product_ids and name not in by_product[product_id]:
+            elif detailed and name not in by_product[product_id]:
                 report.warning(tab, number, f"{product_id} has no Product_Ingredients row for {name!r}.")
     return ids
 
@@ -723,7 +734,8 @@ def run_checks(data: dict) -> tuple[Report, dict]:
     use_servings_column(report, data["Products"])
     product_ids, products, reserved = check_products(report, data["Products"], brand_names, categories)
     with_rows = check_product_ingredients(report, data["Product_Ingredients"], product_ids, products, dictionary)
-    check_product_completeness(report, products, product_ids, with_rows)
+    warned = {value(r, "product_id") for _, r in data["Product_Warnings"]} if "Product_Warnings" in data else None
+    check_product_completeness(report, products, product_ids, with_rows, warned)
     warning_ids = check_warnings(report, data["Product_Warnings"], product_ids) if "Product_Warnings" in data else {}
     claim_ids = check_claims(report, data["Product_Claims"], product_ids, dictionary, data["Product_Ingredients"]) if "Product_Claims" in data else {}
     if "Product_Warnings" in data:
