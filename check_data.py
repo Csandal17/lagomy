@@ -40,7 +40,6 @@ REQUIRED_TABS = ["Products", "Ingredients", "Product_Ingredients"]
 # Dropdown values, as set in the sheet. The sheet's own dropdowns also
 # contain a few leftover header words ("form", "per", "daily_dose_source"),
 # which are deliberately not valid here.
-UNITS = {"mg", "µg", "μg", "g", "IU", "ml", "billion CFU", "other"}
 PER_VALUES = {"per capsule", "per serving", "per tablet", "per spray"}
 FORMS = {"capsule", "liquid", "other", "tablet", "gummy"}
 DATA_SOURCES = {"brand_website", "label_photo", "retailer", "TBC"}
@@ -55,10 +54,16 @@ HEADER_LEFTOVERS = {"form", "per", "daily_dose_source"}
 NO_NRV_TYPES = {"botanical", "amino acid", "fatty acid", "probiotic", "enzyme"}
 
 # Two characters look like "µ": the micro sign (U+00B5) and the Greek
-# letter mu (U+03BC). They don't match each other, so the dataset should
-# use one throughout.
+# letter mu (U+03BC). They don't match each other. The dataset uses the
+# micro sign, so µg is right and μg is an error.
 MICRO_SIGN = "µ"
 GREEK_MU = "μ"
+
+# Units. Weights are fine (g is converted to mg for totals). Counts and
+# volumes are real label values, but they can't be added to weights.
+WEIGHT_UNITS = {"mg", MICRO_SIGN + "g", "g"}
+NON_WEIGHT_UNITS = {"billion CFU", "ml"}
+MICROGRAM_MISSPELLINGS = {"mcg", "ug", "mcgs", GREEK_MU + "g"}
 
 # Nutrient reference values for adults, from Regulation (EU) No 1169/2011,
 # Annex XIII Part A (retained in Great Britain). Used only to sanity-check
@@ -106,7 +111,7 @@ NRV_NAMES = {
     "vitamin b7": "biotin",
     "vitamin b5": "pantothenic acid",
 }
-TO_MICROGRAMS = {"g": 1_000_000, "mg": 1000, MICRO_SIGN + "g": 1, GREEK_MU + "g": 1}
+TO_MICROGRAMS = {"g": 1_000_000, "mg": 1000, MICRO_SIGN + "g": 1}
 
 PLAIN_NUMBER = re.compile(r"^\d+(\.\d+)?$")
 PCT_NRV = re.compile(r"^[<>]?\d+(\.\d+)?%$")
@@ -415,6 +420,22 @@ def nrv_for(ingredient_row: dict) -> tuple[float, str, str] | None:
     return amount, unit, key
 
 
+def check_unit(report, tab, number, unit):
+    if unit in WEIGHT_UNITS:
+        return
+    if unit in NON_WEIGHT_UNITS:
+        report.warning(tab, number, f"unit is {unit}, which is right if the label says so, but can't be added to weights in a total.")
+    elif unit == GREEK_MU + "g":
+        report.error(tab, number, "unit uses the Greek letter mu (μ), which looks like µ but doesn't match it. Pick µg from the dropdown.")
+    elif unit in MICROGRAM_MISSPELLINGS:
+        report.error(tab, number, f"unit {unit!r} should be µg.")
+    elif unit == "IU":
+        report.error(tab, number, "unit is IU. Put the amount in µg and keep the IU figure in notes.")
+    else:
+        allowed = ", ".join(sorted(WEIGHT_UNITS | NON_WEIGHT_UNITS))
+        report.error(tab, number, f"unit {unit!r} isn't allowed. Use one of: {allowed}.")
+
+
 def check_product_ingredients(report, rows, product_ids, products, canonical):
     tab = "Product_Ingredients"
     synonym_owner = {}
@@ -424,9 +445,6 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
         for synonym in value(row, "synonyms").split(";"):
             if synonym.strip():
                 synonym_owner.setdefault(synonym.strip().lower(), name)
-
-    micro_counts = Counter(value(r, "unit")[0] for _, r in rows if value(r, "unit") in (MICRO_SIGN + "g", GREEK_MU + "g"))
-    usual_micro = micro_counts.most_common(1)[0][0] if micro_counts else MICRO_SIGN
 
     seen_rows = {}
     serving_products = {}
@@ -469,15 +487,7 @@ def check_product_ingredients(report, rows, product_ids, products, canonical):
             report.error(tab, number, "amount is blank with no reason in notes.")
 
         if unit:
-            if unit in ("mcg", "ug", "mcgs"):
-                report.error(tab, number, f"unit {unit!r} should be µg.")
-            elif unit not in UNITS:
-                report.error(tab, number, f"unit {unit!r} isn't one of the dropdown values.")
-            elif unit in (MICRO_SIGN + "g", GREEK_MU + "g") and unit[0] != usual_micro:
-                kind = "Greek letter mu" if unit[0] == GREEK_MU else "micro sign"
-                report.error(tab, number, f"unit uses the {kind}, which looks like the µ in other rows but doesn't match it. Pick µg from the dropdown.")
-            elif unit == "other" and not notes:
-                report.warning(tab, number, "unit is 'other' with nothing in notes to say what it is.")
+            check_unit(report, tab, number, unit)
 
         if per:
             if per in HEADER_LEFTOVERS:

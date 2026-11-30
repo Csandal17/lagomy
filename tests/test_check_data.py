@@ -165,31 +165,37 @@ def test_trailing_space_in_a_name(tmp_path):
     assert finding.level == "error" and "space at the start or end" in finding.message
 
 
+@pytest.mark.parametrize("unit", ["mg", f"{MICRO}g", "g"])
+def test_weight_units_are_fine(tmp_path, unit):
+    sheet = clean_sheet()
+    sheet["Product_Ingredients"][3][3] = unit  # turmeric, which has no % NRV to compare
+    assert messages(run(tmp_path, sheet)[0]) == []
+
+
+@pytest.mark.parametrize("unit", ["billion CFU", "ml"])
+def test_non_weight_units_are_warnings(tmp_path, unit):
+    sheet = clean_sheet()
+    sheet["Product_Ingredients"][3][3] = unit
+    finding = only_finding(run(tmp_path, sheet)[0])
+    assert finding.level == "warning" and finding.row == 5
+    assert "can't be added to weights" in finding.message
+
+
 @pytest.mark.parametrize(
     "unit, expected",
     [
         ("mcg", f"should be {MICRO}g"),
-        ("milligrams", "isn't one of the dropdown values"),
+        (f"{GREEK_MU}g", "Greek letter mu"),
+        ("IU", "keep the IU figure in notes"),
+        ("other", "isn't allowed"),
+        ("milligrams", "isn't allowed"),
     ],
 )
 def test_bad_units(tmp_path, unit, expected):
     sheet = clean_sheet()
-    sheet["Product_Ingredients"][0][3] = unit
-    report = run(tmp_path, sheet)[0]
-    assert any(expected in m for m in messages(report, "error")), messages(report)
-
-
-def test_mixed_micro_characters(tmp_path):
-    """µ (micro sign) and μ (Greek mu) look the same but don't match."""
-    sheet = clean_sheet()
-    sheet["Ingredients"].append(["I005", "cyanocobalamin", "vitamin B12", "vitamin", "", "68-19-9", "P6YC3EG204"])
-    sheet["Product_Ingredients"] += [
-        ["P002", "cyanocobalamin", "10", f"{MICRO}g", "per tablet", "400%", ""],
-        ["P002", "vitamin D3", "10", f"{GREEK_MU}g", "per tablet", "200%", ""],
-    ]
+    sheet["Product_Ingredients"][3][3] = unit
     finding = only_finding(run(tmp_path, sheet)[0])
-    assert finding.row == 7
-    assert "Greek letter mu" in finding.message
+    assert finding.level == "error" and expected in finding.message
 
 
 @pytest.mark.parametrize(
