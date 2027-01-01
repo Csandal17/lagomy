@@ -63,6 +63,38 @@ python run_guardrail_eval.py
 
 Note: each eval run executes the full crew against six cases with live searches, so it takes several minutes and costs API credit. Results are written to `eval_results.json`.
 
+## Checking the dataset
+
+`check_data.py` checks the master sheet against the dataset's own rules before anything is published. It only reads the download you give it: it never changes the sheet and never uploads anything.
+
+1. In Google Sheets, open `lagomy_uk_supplement_tracker` and download it in one of two ways:
+   - **The whole sheet as one file (simplest):** File > Download > Microsoft Excel (.xlsx).
+   - **One CSV per tab:** open each of these tabs and choose File > Download > Comma-separated values: Products, Ingredients, Product_Ingredients, Product_Warnings, Product_Claims, Brands, Categories. Google's file names work as they are.
+2. Put the download in a folder called `sheet_export/` in this repo. That folder is in `.gitignore`, so the data never gets committed. Keep only one copy there: if the folder holds both CSVs and an .xlsx, or two .xlsx files, the script stops and asks you to name the file. That way it never checks an old copy by mistake.
+3. Run:
+
+```bash
+uv run python check_data.py sheet_export
+```
+
+You can also name the file: `uv run python check_data.py sheet_export/lagomy_uk_supplement_tracker.xlsx`. The CSV route works with plain `python` too, because it needs nothing beyond Python itself.
+
+It reports three kinds of finding, grouped by tab, with the sheet's own row numbers:
+
+- **ERROR** breaks a rule, and makes the script exit with status 1. For example: an ingredient name that isn't an active canonical name (a synonym, different capitals, or a retired entry), a unit other than `mg`, `µg` or `g` (`mcg`, `IU`, or a Greek μ that looks like µ but doesn't match), a barcode with the wrong check digit or used twice, a published product missing its `data_source`, `barcode_source` or `date_verified`, or `servings_per_day_max` lower than `servings_per_day`.
+- **WARNING** is worth checking, but may be right as it is. For example: a % NRV that doesn't match the amount, an ingredient whose `nutrient` is still TBC, a `billion CFU` or `ml` amount (real, but it can't be added to weights), a published product with no warnings or no servings, or a `nutrient_override` that no ingredient uses (fine for phosphorus, but it might be a typo).
+- **INFO** is a list to read, not a problem. For example: every blank amount (the app shows "not stated on label", never zero), an ingredient that appears twice in one product (confirm they're separate components, like P004's two tablets), or the same warning text tagged twice for one product.
+
+It also prints a summary with the next free IDs (P, I, W, C and B), so new rows don't need counting by hand.
+
+The servings column can be called `units_per_day` or `servings_per_day`, so the sheet's header can be renamed at any time.
+
+The tests use small made-up sheets, never the real data, and run every check from both CSVs and an .xlsx:
+
+```bash
+uv run --with pytest pytest
+```
+
 ## Status
 
 In active development, built in the open.
